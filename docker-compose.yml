@@ -1,0 +1,257 @@
+services:
+  # ── PostgreSQL: App DB (NestJS in S03) ────────────────────────────
+  app-db:
+    image: postgres:16-alpine
+    container_name: app-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${APP_DB_NAME:-todo_app}
+      POSTGRES_USER: ${APP_DB_USER:-app_user}
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:-app_password}
+    volumes:
+      - app-db-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${APP_DB_USER:-app_user} -d ${APP_DB_NAME:-todo_app}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── NestJS: Todo API ─────────────────────────────────────────────
+  nest-api:
+    build:
+      context: ./nest-api
+      dockerfile: Dockerfile
+    container_name: nest-api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://app_user:app_password@app-db:5432/todo_app
+    ports:
+      - "3001:3000"
+    depends_on:
+      app-db:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/todos || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    labels:
+      app: todo-auth
+      service: nest-api
+
+  # ── PostgreSQL: Keycloak DB ────────────────────────────────────────
+  keycloak-db:
+    image: postgres:16-alpine
+    container_name: keycloak-db
+    restart: unless-stopped
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: ${KEYCLOAK_DB_NAME:-keycloak}
+      POSTGRES_USER: ${KEYCLOAK_DB_USER:-keycloak}
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:-keycloak}
+    volumes:
+      - keycloak-db-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KEYCLOAK_DB_USER:-keycloak} -d ${KEYCLOAK_DB_NAME:-keycloak}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── PostgreSQL: Kong DB ────────────────────────────────────────────
+  kong-db:
+    image: postgres:16-alpine
+    container_name: kong-db
+    restart: unless-stopped
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_DB: ${KONG_DB_NAME:-kong}
+      POSTGRES_USER: ${KONG_DB_USER:-kong}
+      POSTGRES_PASSWORD: ${KONG_DB_PASSWORD:-kong}
+    volumes:
+      - kong-db-data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KONG_DB_USER:-kong} -d ${KONG_DB_NAME:-kong}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── Keycloak ───────────────────────────────────────────────────────
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: keycloak
+    restart: unless-stopped
+    command: start-dev --import-realm
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/${KEYCLOAK_DB_NAME:-keycloak}
+      KC_DB_USERNAME: ${KEYCLOAK_DB_USER:-keycloak}
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:-keycloak}
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "echo > /dev/tcp/localhost/8080"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 60s
+    labels:
+      app: todo-auth
+      service: keycloak
+
+  # ── Kong: Database Migration ───────────────────────────────────────
+  kong-migration:
+    image: kong:3.9
+    container_name: kong-migration
+    command: kong migrations bootstrap
+    environment:
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-db
+      KONG_PG_USER: ${KONG_DB_USER:-kong}
+      KONG_PG_PASSWORD: ${KONG_DB_PASSWORD:-kong}
+      KONG_PG_DATABASE: ${KONG_DB_NAME:-kong}
+    depends_on:
+      kong-db:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: "no"
+    labels:
+      app: todo-auth
+      service: kong-migration
+
+  # ── Kong Gateway ───────────────────────────────────────────────────
+  kong:
+    image: kong:3.9
+    container_name: kong
+    restart: unless-stopped
+    environment:
+      KONG_DATABASE: postgres
+      KONG_PG_HOST: kong-db
+      KONG_PG_USER: ${KONG_DB_USER:-kong}
+      KONG_PG_PASSWORD: ${KONG_DB_PASSWORD:-kong}
+      KONG_PG_DATABASE: ${KONG_DB_NAME:-kong}
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+    ports:
+      - "8000:8000"
+      - "8001:8001"
+    depends_on:
+      kong-migration:
+        condition: service_completed_successfully
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "kong health"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    labels:
+      app: todo-auth
+      service: kong
+
+  # ── decK: Declarative Config Sync ──────────────────────────────────
+  deck-init:
+    image: kong/deck:v1.40.0
+    container_name: deck-init
+    command: sync --kong-addr http://kong:8001 --state /kong/kong.yaml
+    environment:
+      DECK_ANALYTICS: "off"
+    volumes:
+      - ./kong/kong.yaml:/kong/kong.yaml:ro
+    depends_on:
+      kong:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: "no"
+    labels:
+      app: todo-auth
+      service: deck-init
+
+  # ── Kong: JWT Validation Init ────────────────────────────────────
+  kong-jwt-init:
+    image: curlimages/curl:latest
+    container_name: kong-jwt-init
+    command: ["/bin/sh", "/scripts/kong-jwt-setup.sh"]
+    environment:
+      KEYCLOAK_URL: http://keycloak:8080
+      KONG_ADMIN_URL: http://kong:8001
+    volumes:
+      - ./scripts/kong-jwt-setup.sh:/scripts/kong-jwt-setup.sh:ro
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      kong:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: "no"
+    labels:
+      app: todo-auth
+      service: kong-jwt-init
+
+  # ── Next.js BFF ──────────────────────────────────────────────────
+  next-app:
+    build:
+      context: ./next-app
+      dockerfile: Dockerfile
+    container_name: next-app
+    restart: unless-stopped
+    environment:
+      AUTH_KEYCLOAK_ID: ${AUTH_KEYCLOAK_ID:-todo-app}
+      AUTH_KEYCLOAK_SECRET: ${AUTH_KEYCLOAK_SECRET}
+      AUTH_KEYCLOAK_ISSUER: ${AUTH_KEYCLOAK_ISSUER:-http://keycloak:8080/realms/todo-app}
+      AUTH_SECRET: ${AUTH_SECRET}
+      AUTH_URL: ${AUTH_URL:-http://localhost:3000}
+      KONG_URL: ${KONG_URL:-http://kong:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/auth/csrf || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    labels:
+      app: todo-auth
+      service: next-app
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  app-db-data:
+  keycloak-db-data:
+  kong-db-data:

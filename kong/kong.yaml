@@ -1,0 +1,16 @@
+_format_version: "3.0"
+_transform: true
+
+# ── Services ──────────────────────────────────────────────────────────
+# Upstream points to nest-api:3000 (NestJS app, added in S03)
+services:
+  - name: todo-api
+    url: http://nest-api:3000
+    routes:
+      - name: todos-route
+        paths:
+          - /todos
+        strip_path: false
+
+# ── Plugins ───────────────────────────────────────────────────────────
+# JWT plugin will be added by S04 (Kong ↔ Keycloak OIDC integration)

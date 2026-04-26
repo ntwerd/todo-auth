@@ -1,0 +1,32 @@
+# GSD / planning
+.gsd/
+.planning/
+.audits/
+
+# Git
+.git/
+.gitignore
+
+# AI tool configs
+.agents/
+.claude/
+.kiro/
+
+# Documentation (not needed in build context)
+*.md
+!README.md
+
+# Node (if any host-level node_modules)
+node_modules/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment (sensitive)
+.env
+.env.*
